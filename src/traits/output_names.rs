@@ -35,6 +35,7 @@
 //! ```
 
 use crate::traits::{Error, Result};
+use std::collections::HashSet;
 
 /// A fitted transformer that can describe the columns its `transform` emits.
 ///
@@ -147,6 +148,41 @@ pub(crate) fn ensure_required_present(
         }
     }
     Ok(())
+}
+
+/// Ordered schema for planners that read and update names as they generate columns.
+pub(crate) struct EvolvingNames {
+    names: Vec<String>,
+    present: HashSet<String>,
+}
+
+impl EvolvingNames {
+    pub(crate) fn new(input_columns: &[String]) -> Self {
+        Self {
+            names: input_columns.to_vec(),
+            present: input_columns.iter().cloned().collect(),
+        }
+    }
+
+    pub(crate) fn require(&self, name: &str, who: &str) -> Result<()> {
+        if !self.present.contains(name) {
+            return Err(Error::InvalidInput(format!(
+                "{who}.feature_names_out: column '{name}' not found in the input columns."
+            )));
+        }
+        Ok(())
+    }
+
+    /// Append a new name, or keep the original position when replacing a column.
+    pub(crate) fn add(&mut self, name: String) {
+        if self.present.insert(name.clone()) {
+            self.names.push(name);
+        }
+    }
+
+    pub(crate) fn into_names(self) -> Vec<String> {
+        self.names
+    }
 }
 
 /// Reject generated names that collide with an input column or with an

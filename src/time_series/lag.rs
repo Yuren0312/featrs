@@ -4,7 +4,7 @@
 //! in forecasting models. Analogous to `df.shift()` in pandas.
 
 use crate::traits::FeatureNamesOut;
-use crate::traits::output_names::{ensure_fitted, ensure_required_present};
+use crate::traits::output_names::{EvolvingNames, ensure_fitted};
 use crate::traits::{Error, Fit, Result, Transform};
 use polars::prelude::*;
 use std::collections::HashSet;
@@ -134,17 +134,14 @@ impl FeatureNamesOut for Lagger {
         // `transform` reads each source from the growing output frame, so a
         // source may be satisfied by an earlier generated column. Mirror that
         // order: validate against the evolving name set.
-        let mut names = input_columns.to_vec();
+        let mut names = EvolvingNames::new(input_columns);
         for col in &self.columns {
-            ensure_required_present(&names, std::slice::from_ref(col), "Lagger")?;
+            names.require(col, "Lagger")?;
             for period in &self.periods {
-                let generated = format!("{col}_lag_{period}");
-                if !names.contains(&generated) {
-                    names.push(generated);
-                }
+                names.add(format!("{col}_lag_{period}"));
             }
         }
-        Ok(names)
+        Ok(names.into_names())
     }
 }
 

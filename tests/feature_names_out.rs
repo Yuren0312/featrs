@@ -230,6 +230,34 @@ fn feature_generators_match() {
 }
 
 #[test]
+fn time_series_plans_preserve_replacements_and_generated_sources() {
+    fn check<T>(mut transformer: T, generated: &str)
+    where
+        T: Fit<DataFrame, Output = ()> + Transform<DataFrame, Output = DataFrame> + FeatureNamesOut,
+    {
+        let values = [1.0, 2.0, 3.0];
+        let fitted_on = frame(3, vec![f64_col(generated, &values), f64_col("a", &values)]);
+        transformer.fit(fitted_on.clone()).unwrap();
+        let regenerated = frame(3, vec![f64_col("a", &values)]);
+        for input in [fitted_on, regenerated] {
+            let predicted = transformer.feature_names_out(&names(&input)).unwrap();
+            let transformed = transformer.transform(input).unwrap();
+            assert_eq!(predicted, names(&transformed));
+        }
+        let err = transformer
+            .feature_names_out(&[generated.into()])
+            .unwrap_err();
+        assert!(matches!(err, Error::InvalidInput(_)));
+    }
+
+    check(Lagger::new(&["a", "a_lag_1"], &[1]), "a_lag_1");
+    check(
+        RollingAggregator::new(&["a", "a_mean_2"], 2, RollingFn::Mean),
+        "a_mean_2",
+    );
+}
+
+#[test]
 fn text_vectorizers_match() {
     assert_names_match(CountVectorizer::new().column("text"), text_df());
     assert_names_match(TFIDFVectorizer::new().column("text"), text_df());

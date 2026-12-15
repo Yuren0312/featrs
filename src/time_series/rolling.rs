@@ -5,7 +5,7 @@
 
 use super::statistics::{window_mean, window_std_dev};
 use crate::traits::FeatureNamesOut;
-use crate::traits::output_names::{ensure_fitted, ensure_required_present};
+use crate::traits::output_names::{EvolvingNames, ensure_fitted};
 use crate::traits::{Error, Fit, Result, Transform};
 use polars::prelude::*;
 
@@ -198,15 +198,12 @@ impl FeatureNamesOut for RollingAggregator {
             RollingFn::Sum => "sum",
         };
         // `transform` reads each source from the growing output frame.
-        let mut names = input_columns.to_vec();
+        let mut names = EvolvingNames::new(input_columns);
         for col in &self.columns {
-            ensure_required_present(&names, std::slice::from_ref(col), "RollingAggregator")?;
-            let generated = format!("{col}_{fn_name}_{}", self.window_size);
-            if !names.contains(&generated) {
-                names.push(generated);
-            }
+            names.require(col, "RollingAggregator")?;
+            names.add(format!("{col}_{fn_name}_{}", self.window_size));
         }
-        Ok(names)
+        Ok(names.into_names())
     }
 }
 
