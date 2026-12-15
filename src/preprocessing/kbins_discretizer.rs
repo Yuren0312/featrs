@@ -21,7 +21,9 @@ use crate::traits::FeatureNamesOut;
 use crate::traits::output_names::{ensure_fitted, ensure_required_present};
 use crate::traits::streaming::FitPartial;
 use crate::traits::{Error, Fit, Result, Transform};
-use crate::util::{replace_f64_column, require_f64_columns};
+use crate::util::{
+    DEFAULT_MAX_OUTPUT_CELLS, check_output_cells, replace_f64_column, require_f64_columns,
+};
 use polars::prelude::*;
 use std::collections::{HashMap, HashSet};
 
@@ -87,6 +89,9 @@ struct BinEdges {
 /// consumers should read [`effective_bins`](Self::effective_bins) per fitted
 /// column rather than sizing inputs by `n_bins`.
 ///
+/// One-hot transforms return [`Error::InvalidInput`] before allocating bin
+/// columns if their combined size exceeds [`max_output_cells`](Self::max_output_cells).
+///
 /// # Example
 ///
 /// ```rust
@@ -111,6 +116,7 @@ pub struct KBinsDiscretizer {
     n_bins: usize,
     strategy: BinStrategy,
     encode: EncodeMode,
+    max_output_cells: usize,
     bin_edges: Option<Vec<BinEdges>>,
     /// Running statistics of a batched fit ([`FitPartial`]).
     partial: Option<KBinsPartial>,
@@ -143,6 +149,7 @@ impl KBinsDiscretizer {
             n_bins: 5,
             strategy: BinStrategy::Uniform,
             encode: EncodeMode::Ordinal,
+            max_output_cells: DEFAULT_MAX_OUTPUT_CELLS,
             bin_edges: None,
             partial: None,
         }
@@ -182,6 +189,16 @@ impl KBinsDiscretizer {
     /// `finalize_fit` uses the new mode.
     pub fn encode(mut self, e: EncodeMode) -> Self {
         self.encode = e;
+        self
+    }
+
+    /// Set the maximum number of new `Float64` cells a one-hot transform
+    /// may allocate (default [`DEFAULT_MAX_OUTPUT_CELLS`]).
+    ///
+    /// Only emitted bin columns count toward the limit. This applies per
+    /// transform call and does not affect fitting or ordinal encoding.
+    pub fn max_output_cells(mut self, n: usize) -> Self {
+        self.max_output_cells = n;
         self
     }
 
@@ -791,6 +808,36 @@ impl Transform<DataFrame> for KBinsDiscretizer {
             EncodeMode::OneHot | EncodeMode::OneHotDropFirst => {
                 let by_name: HashMap<&str, &BinEdges> =
                     bins.iter().map(|b| (b.column.as_str(), b)).collect();
+                let start = usize::from(self.encode == EncodeMode::OneHotDropFirst);
+                let width = x
+                    .columns()
+                    .iter()
+                    .filter_map(|col| by_name.get(col.name().as_str()))
+                    .try_fold(0usize, |width, be| {
+                        width.checked_add(be.edges.len() - 1 - start)
+                    })
+                    .ok_or_else(|| {
+                        Error::InvalidInput(
+                            "KBinsDiscretizer.transform: one-hot output column count overflows."
+                                .into(),
+                        )
+                    })?;
+                let rows = x.height();
+                check_output_cells(
+                    "KBinsDiscretizer.transform",
+                    rows,
+                    width,
+                    self.max_output_cells,
+                )?;
+                if rows
+                    .checked_mul(width)
+                    .and_then(|cells| cells.checked_mul(size_of::<f64>()))
+                    .is_none_or(|bytes| bytes > isize::MAX as usize)
+                {
+                    return Err(Error::InvalidInput(format!(
+                        "KBinsDiscretizer.transform: the dense output of {rows} rows x {width} columns is too large to allocate."
+                    )));
+                }
                 let mut out_cols: Vec<Column> = Vec::new();
 
                 for col in x.columns() {
@@ -807,11 +854,6 @@ impl Transform<DataFrame> for KBinsDiscretizer {
                         ))
                     })?;
                     let n_bins = be.edges.len() - 1;
-                    let start = if self.encode == EncodeMode::OneHotDropFirst {
-                        1
-                    } else {
-                        0
-                    };
                     for j in start..n_bins {
                         let vals: Vec<f64> = ca
                             .iter()
@@ -1085,6 +1127,45 @@ mod tests {
         assert!(out.column("x_bin_0").is_err()); // first bin dropped
         assert!(out.column("x_bin_1").is_ok());
         assert!(out.column("x_bin_2").is_ok());
+    }
+
+    #[test]
+    fn test_onehot_budget_counts_all_emitted_bins() {
+        let train = df!("x" => [0.0, 1.0], "y" => [0.0, 1.0]).unwrap();
+        let input = df!(
+            "x" => [0.0, 0.5, 1.0],
+            "y" => [0.0, 0.5, 1.0],
+            "label" => ["a", "b", "c"],
+        )
+        .unwrap();
+
+        for (mode, emitted_per_column) in
+            [(EncodeMode::OneHot, 3), (EncodeMode::OneHotDropFirst, 2)]
+        {
+            let cells = input.height() * 2 * emitted_per_column;
+            let mut kb = KBinsDiscretizer::new()
+                .n_bins(3)
+                .encode(mode)
+                .max_output_cells(cells - 1);
+            kb.fit(train.clone()).unwrap();
+            assert!(matches!(
+                kb.transform(input.clone()),
+                Err(Error::InvalidInput(msg)) if msg.contains("max_output_cells")
+            ));
+
+            let kb = kb.max_output_cells(cells);
+            assert_eq!(
+                kb.transform(input.clone()).unwrap().width(),
+                2 * emitted_per_column + 1
+            );
+
+            let kb = kb.max_output_cells(cells / 2);
+            let subset = input.select(["x", "label"]).unwrap();
+            assert_eq!(
+                kb.transform(subset).unwrap().width(),
+                emitted_per_column + 1
+            );
+        }
     }
 
     #[test]
