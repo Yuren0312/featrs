@@ -25,6 +25,8 @@ use crate::util::{replace_f64_column, require_f64_columns};
 use polars::prelude::*;
 use std::collections::{HashMap, HashSet};
 
+const KMEANS_MAX_ITER: usize = 100;
+
 /// Strategy used to choose bin boundaries for each column.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BinStrategy {
@@ -111,6 +113,7 @@ pub struct KBinsDiscretizer {
     n_bins: usize,
     strategy: BinStrategy,
     encode: EncodeMode,
+    max_kmeans_work: usize,
     bin_edges: Option<Vec<BinEdges>>,
     /// Running statistics of a batched fit ([`FitPartial`]).
     partial: Option<KBinsPartial>,
@@ -130,8 +133,12 @@ impl KBinsDiscretizer {
     /// Both strategies allocate `n_bins + 1` edges per column regardless of
     /// the data, so [`fit`](Fit::fit) rejects a larger value with
     /// [`Error::InvalidInput`] before allocating. [`BinStrategy::KMeans`]
-    /// produces at most one bin per distinct value and is not limited.
+    /// produces at most one bin per distinct value and instead uses the
+    /// [work budget](Self::max_kmeans_work) for iterative fitting.
     pub const MAX_N_BINS: usize = 65_536;
+
+    /// Default work budget for iterative KMeans fitting, in value-center visits.
+    pub const DEFAULT_MAX_KMEANS_WORK: usize = 256 * 1024 * 1024;
 
     /// Create a new `KBinsDiscretizer`.
     ///
@@ -143,6 +150,7 @@ impl KBinsDiscretizer {
             n_bins: 5,
             strategy: BinStrategy::Uniform,
             encode: EncodeMode::Ordinal,
+            max_kmeans_work: Self::DEFAULT_MAX_KMEANS_WORK,
             bin_edges: None,
             partial: None,
         }
@@ -185,6 +193,21 @@ impl KBinsDiscretizer {
         self
     }
 
+    /// Set the work budget for the next KMeans fit (default:
+    /// [DEFAULT_MAX_KMEANS_WORK](Self::DEFAULT_MAX_KMEANS_WORK)).
+    ///
+    /// The budget is shared across columns. Before iterating on each column,
+    /// fit reserves twice the product of its finite observation count, center
+    /// count, and maximum iteration count (100), to cover both assignment
+    /// comparisons and possible overflow recovery scans. If that reservation
+    /// exceeds the remaining budget, fit returns [Error::InvalidInput].
+    /// Columns that need no iteration, including those with at most n_bins
+    /// distinct finite values, use none of this budget.
+    pub fn max_kmeans_work(mut self, n: usize) -> Self {
+        self.max_kmeans_work = n;
+        self
+    }
+
     /// Reject an `n_bins` that `fit` and a batched fit cannot use. `who` names
     /// the caller in the error.
     fn check_n_bins(&self, who: &str) -> Result<()> {
@@ -196,7 +219,7 @@ impl KBinsDiscretizer {
         }
         // Uniform and quantile allocate `n_bins + 1` edges per column no
         // matter how many distinct values there are, so bound them before
-        // any edge builder runs. KMeans stops at the distinct-value count.
+        // any edge builder runs. KMeans bounds iterative work separately.
         if self.strategy != BinStrategy::KMeans && self.n_bins > Self::MAX_N_BINS {
             return Err(Error::InvalidInput(format!(
                 "{who}: n_bins must be at most {} for the {:?} strategy, got {}.",
@@ -465,11 +488,16 @@ fn edges_from_centers(values: &[f64], centers: &[f64]) -> Vec<f64> {
 /// edges.
 ///
 /// If the data has fewer distinct values than `k` requested centers, one bin
-/// per distinct value is produced. Convergence is bounded by `max_iter`
+/// per distinct value is produced. Convergence is bounded by `KMEANS_MAX_ITER`
 /// iterations; centers that collapse together (possible when values are
 /// tightly clustered) are merged via deduplication of the final sorted
 /// centers, so the effective number of bins may be less than `k`.
-fn kmeans_edges(values: &[f64], k: usize, max_iter: usize) -> Vec<f64> {
+fn kmeans_edges(
+    values: &[f64],
+    k: usize,
+    remaining_work: &mut usize,
+    name: &str,
+) -> Result<Vec<f64>> {
     let mut distinct: Vec<f64> = Vec::new();
     for &v in values {
         if distinct.last().is_none_or(|&l| l != v) {
@@ -481,14 +509,30 @@ fn kmeans_edges(values: &[f64], k: usize, max_iter: usize) -> Vec<f64> {
     // Fewer distinct training values than requested centers: one bin per
     // distinct value.
     if nd <= k {
-        return edges_from_centers(values, &distinct);
+        return Ok(edges_from_centers(values, &distinct));
     }
+
+    // Each iteration compares every value with every center, and overflow
+    // recovery may scan the values once more per center.
+    *remaining_work = values
+        .len()
+        .checked_mul(k)
+        .and_then(|work| work.checked_mul(2 * KMEANS_MAX_ITER))
+        .and_then(|work| remaining_work.checked_sub(work))
+        .ok_or_else(|| {
+            Error::InvalidInput(format!(
+                "KBinsDiscretizer.fit: KMeans column '{name}' exceeds the remaining \
+                 max_kmeans_work budget of {remaining_work} with {} finite values and {k} centers. \
+                 Reduce n_bins or the input size, or raise the budget with .max_kmeans_work(n).",
+                values.len()
+            ))
+        })?;
 
     // Seed centers at evenly spaced ranks within the distinct values.
     let mut centers: Vec<f64> = (0..k).map(|i| distinct[(i * (nd - 1)) / (k - 1)]).collect();
 
     let mut assignment: Vec<usize> = Vec::new();
-    for iter in 0..max_iter {
+    for iter in 0..KMEANS_MAX_ITER {
         let mut next = vec![0usize; values.len()];
         // The initial `assignment` is empty; the first iteration must always
         // be treated as a change (otherwise an all-center-0 first pass would
@@ -556,7 +600,7 @@ fn kmeans_edges(values: &[f64], k: usize, max_iter: usize) -> Vec<f64> {
             final_centers.push(c);
         }
     }
-    edges_from_centers(values, &final_centers)
+    Ok(edges_from_centers(values, &final_centers))
 }
 
 impl Fit<DataFrame> for KBinsDiscretizer {
@@ -579,6 +623,7 @@ impl Fit<DataFrame> for KBinsDiscretizer {
 
         let cols = require_f64_columns(&x, "KBinsDiscretizer")?;
         let mut bins = Vec::with_capacity(cols.len());
+        let mut remaining_kmeans_work = self.max_kmeans_work;
 
         for name in &cols {
             let s = x.column(name.as_str()).map_err(|e| {
@@ -610,7 +655,9 @@ impl Fit<DataFrame> for KBinsDiscretizer {
                 match self.strategy {
                     BinStrategy::Uniform => uniform_edges(&vals, self.n_bins),
                     BinStrategy::Quantile => quantile_edges(&vals, self.n_bins),
-                    BinStrategy::KMeans => kmeans_edges(&vals, self.n_bins, 100),
+                    BinStrategy::KMeans => {
+                        kmeans_edges(&vals, self.n_bins, &mut remaining_kmeans_work, name)?
+                    }
                 }
             };
             bins.push(self.finish_edges(name, &raw, "KBinsDiscretizer.fit")?);
@@ -1224,9 +1271,50 @@ mod tests {
         // n_bins never allocates beyond the data and stays accepted.
         let mut kb = KBinsDiscretizer::new()
             .n_bins(usize::MAX)
-            .strategy(BinStrategy::KMeans);
+            .strategy(BinStrategy::KMeans)
+            .max_kmeans_work(0);
         kb.fit(make_df(&[0.0, 1.0])).unwrap();
         assert_eq!(kb.effective_bins("x"), Some(2));
+    }
+
+    #[test]
+    fn test_kmeans_rejects_fit_over_default_work_budget() {
+        let mut kb = KBinsDiscretizer::new()
+            .strategy(BinStrategy::KMeans)
+            .n_bins(2_000);
+        kb.fit(make_df(&[0.0, 1.0, 2.0])).unwrap();
+
+        let values: Vec<_> = (0..3_000).map(f64::from).collect();
+        let err = kb.fit(make_df(&values)).unwrap_err();
+        assert!(matches!(err, Error::InvalidInput(_)));
+        assert!(err.to_string().contains("max_kmeans_work"));
+        assert_eq!(kb.effective_bins("x"), None);
+    }
+
+    #[test]
+    fn test_kmeans_work_budget_is_shared_across_columns() {
+        let values = [Some(0.0_f64), Some(1.0), Some(2.0), None, Some(f64::NAN)];
+        let df = DataFrame::new(
+            values.len(),
+            vec![
+                Column::from(Series::new("x".into(), values.as_slice())),
+                Column::from(Series::new("y".into(), values.as_slice())),
+            ],
+        )
+        .unwrap();
+        let mut kb = KBinsDiscretizer::new()
+            .strategy(BinStrategy::KMeans)
+            .n_bins(2)
+            .max_kmeans_work(1_200);
+        kb.fit(df.select(["x"]).unwrap()).unwrap();
+        let err = kb.fit(df.clone()).unwrap_err();
+        assert!(matches!(err, Error::InvalidInput(_)));
+        assert!(err.to_string().contains("column 'y'"));
+
+        let mut kb = kb.max_kmeans_work(2_400);
+        kb.fit(df).unwrap();
+        assert_eq!(kb.effective_bins("x"), Some(2));
+        assert_eq!(kb.effective_bins("y"), Some(2));
     }
 
     #[test]
