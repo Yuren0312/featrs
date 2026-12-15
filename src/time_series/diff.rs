@@ -3,7 +3,7 @@
 //! [`Difference`] computes `x[t] - x[t - period]` and percentage change.
 
 use crate::traits::FeatureNamesOut;
-use crate::traits::output_names::{ensure_fitted, ensure_required_present};
+use crate::traits::output_names::{OutputNames, ensure_fitted};
 use crate::traits::{Error, Fit, Result, Transform};
 use polars::prelude::*;
 
@@ -168,15 +168,13 @@ impl FeatureNamesOut for Difference {
         ensure_fitted(self.fitted, "Difference")?;
         let suffix = if self.pct_change { "pct" } else { "diff" };
         // `transform` reads each source from the growing output frame.
-        let mut names = input_columns.to_vec();
+        let mut names = OutputNames::new(input_columns);
         for col in &self.columns {
-            ensure_required_present(&names, std::slice::from_ref(col), "Difference")?;
+            names.require(col, "Difference")?;
             let generated = format!("{col}_{suffix}_{}", self.period);
-            if !names.contains(&generated) {
-                names.push(generated);
-            }
+            names.append(generated);
         }
-        Ok(names)
+        Ok(names.into_names())
     }
 }
 

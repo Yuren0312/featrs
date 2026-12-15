@@ -35,6 +35,8 @@
 //! ```
 
 use crate::traits::{Error, Result};
+use std::borrow::Cow;
+use std::collections::HashSet;
 
 /// A fitted transformer that can describe the columns its `transform` emits.
 ///
@@ -139,14 +141,63 @@ pub(crate) fn ensure_required_present(
     required: &[String],
     who: &str,
 ) -> Result<()> {
-    for name in required {
-        if !input_columns.contains(name) {
-            return Err(Error::InvalidInput(format!(
-                "{who}.feature_names_out: column '{name}' not found in the input columns."
-            )));
+    let missing = match required {
+        [] => None,
+        [name] => (!input_columns.contains(name)).then_some(name),
+        _ => {
+            let present: HashSet<&str> = input_columns.iter().map(String::as_str).collect();
+            required
+                .iter()
+                .find(|name| !present.contains(name.as_str()))
+        }
+    };
+    match missing {
+        Some(name) => Err(missing_column(name, who)),
+        None => Ok(()),
+    }
+}
+
+fn missing_column(name: &str, who: &str) -> Error {
+    Error::InvalidInput(format!(
+        "{who}.feature_names_out: column '{name}' not found in the input columns."
+    ))
+}
+
+/// Track ordered names and membership as a planner appends columns.
+pub(crate) struct OutputNames<'a> {
+    names: Vec<String>,
+    present: HashSet<Cow<'a, str>>,
+}
+
+impl<'a> OutputNames<'a> {
+    pub(crate) fn new(input_columns: &'a [String]) -> Self {
+        Self {
+            names: input_columns.to_vec(),
+            present: input_columns
+                .iter()
+                .map(|name| Cow::Borrowed(name.as_str()))
+                .collect(),
         }
     }
-    Ok(())
+
+    pub(crate) fn require(&self, name: &str, who: &str) -> Result<()> {
+        if self.present.contains(name) {
+            Ok(())
+        } else {
+            Err(missing_column(name, who))
+        }
+    }
+
+    pub(crate) fn append(&mut self, name: String) {
+        if !self.present.contains(name.as_str()) {
+            self.present.insert(Cow::Owned(name.clone()));
+            self.names.push(name);
+        }
+    }
+
+    pub(crate) fn into_names(self) -> Vec<String> {
+        self.names
+    }
 }
 
 /// Reject generated names that collide with an input column or with an
@@ -184,13 +235,11 @@ pub(crate) fn with_generated_names(
     input_columns: &[String],
     generated: impl IntoIterator<Item = String>,
 ) -> Vec<String> {
-    let mut names = input_columns.to_vec();
+    let mut names = OutputNames::new(input_columns);
     for name in generated {
-        if !names.contains(&name) {
-            names.push(name);
-        }
+        names.append(name);
     }
-    names
+    names.into_names()
 }
 
 /// Reject duplicate names before a composition layer reports a schema.

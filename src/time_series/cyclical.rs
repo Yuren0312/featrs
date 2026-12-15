@@ -5,7 +5,7 @@
 //! in the encoded space.
 
 use crate::traits::FeatureNamesOut;
-use crate::traits::output_names::{ensure_fitted, ensure_required_present};
+use crate::traits::output_names::{OutputNames, ensure_fitted};
 use crate::traits::{Error, Fit, Result, Transform};
 use polars::prelude::*;
 use std::collections::HashSet;
@@ -187,16 +187,14 @@ impl FeatureNamesOut for CyclicalEncoder {
     fn feature_names_out(&self, input_columns: &[String]) -> Result<Vec<String>> {
         ensure_fitted(self.fitted, "CyclicalEncoder")?;
         // `transform` reads each source from the growing output frame.
-        let mut names = input_columns.to_vec();
+        let mut names = OutputNames::new(input_columns);
         for (col, _) in &self.columns {
-            ensure_required_present(&names, std::slice::from_ref(col), "CyclicalEncoder")?;
+            names.require(col, "CyclicalEncoder")?;
             for generated in [format!("{col}_sin"), format!("{col}_cos")] {
-                if !names.contains(&generated) {
-                    names.push(generated);
-                }
+                names.append(generated);
             }
         }
-        Ok(names)
+        Ok(names.into_names())
     }
 }
 

@@ -230,6 +230,52 @@ fn feature_generators_match() {
 }
 
 #[test]
+fn cyclical_and_difference_can_plan_from_earlier_outputs() {
+    fn check<T>(mut transformer: T, generated_source: &str)
+    where
+        T: Fit<DataFrame, Output = ()> + Transform<DataFrame, Output = DataFrame> + FeatureNamesOut,
+    {
+        let source = f64_col("a", &[1.0, 2.0]);
+        let generated = f64_col(generated_source, &[3.0, 4.0]);
+        let fit_frame = frame(2, vec![generated, source.clone()]);
+        transformer.fit(fit_frame.clone()).unwrap();
+
+        // Exercise both overwriting the first input column and producing a
+        // source that did not exist when transform started.
+        for input in [fit_frame, frame(2, vec![source])] {
+            let planned = transformer.feature_names_out(&names(&input)).unwrap();
+            let actual = transformer.transform(input).unwrap();
+            assert_eq!(planned, names(&actual));
+        }
+    }
+
+    check(CyclicalEncoder::new(&["a", "a_sin"], 24), "a_sin");
+    check(Difference::diff(&["a", "a_diff_1"], 1), "a_diff_1");
+}
+
+#[test]
+fn expanding_requires_sources_in_the_original_input() {
+    let source = f64_col("a", &[1.0, 2.0]);
+    let existing = f64_col("a_expanding_mean", &[3.0, 4.0]);
+    let mut transformer = ExpandingAggregator::new(&["a", "a_expanding_mean"], ExpandingFn::Mean);
+
+    let fit_frame = frame(2, vec![existing, source.clone()]);
+    transformer.fit(fit_frame.clone()).unwrap();
+    let planned = transformer.feature_names_out(&names(&fit_frame)).unwrap();
+    assert_eq!(planned, names(&transformer.transform(fit_frame).unwrap()));
+
+    let input = frame(2, vec![source]);
+    assert!(matches!(
+        transformer.feature_names_out(&names(&input)),
+        Err(featrs::traits::Error::InvalidInput(message)) if message.contains("'a_expanding_mean'")
+    ));
+    assert!(matches!(
+        transformer.transform(input),
+        Err(featrs::traits::Error::InvalidInput(_))
+    ));
+}
+
+#[test]
 fn text_vectorizers_match() {
     assert_names_match(CountVectorizer::new().column("text"), text_df());
     assert_names_match(TFIDFVectorizer::new().column("text"), text_df());
