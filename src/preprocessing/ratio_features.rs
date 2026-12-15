@@ -56,8 +56,8 @@ use crate::traits::output_names::{
 };
 use crate::traits::{Error, Fit, Result, Transform};
 use crate::util::{
-    DEFAULT_MAX_TERMS, check_generated_name_collisions, check_term_count, pair_count,
-    require_f64_columns, series_div,
+    DEFAULT_MAX_TERMS, check_generated_name_bytes, check_generated_name_collisions,
+    check_term_count, pair_count, pair_name_bytes, require_f64_columns, series_div,
 };
 
 /// Suffix inserted between the two source column names to form a ratio
@@ -75,6 +75,9 @@ const NAME_SEP: &str = "_div_";
 /// reciprocals). `fit`, `transform` and `feature_names_out` reject more than
 /// [`max_terms`](RatioFeatures::max_terms) of them with
 /// [`Error::InvalidInput`] before any is generated.
+///
+/// These operations also reject generated names totaling more than 256 MiB
+/// of UTF-8 text, before formatting them.
 ///
 /// # Example
 ///
@@ -204,14 +207,19 @@ impl RatioFeatures {
         self.fitted_columns.clear();
     }
 
-    /// Reject `n` columns whose ratios exceed the `max_terms` budget.
-    fn check_term_budget(&self, n: usize) -> Result<()> {
+    /// Check both budgets before formatting any ratio name.
+    fn check_budgets(&self, columns: &[String]) -> Result<()> {
         let factor = if self.include_reciprocal { 2 } else { 1 };
         check_term_count(
             "RatioFeatures",
-            pair_count(n, false).and_then(|pairs| pairs.checked_mul(factor)),
+            pair_count(columns.len(), false).and_then(|pairs| pairs.checked_mul(factor)),
             self.max_terms,
-        )
+        )?;
+        check_generated_name_bytes(
+            "RatioFeatures",
+            pair_name_bytes(columns, NAME_SEP, false, factor),
+        )?;
+        Ok(())
     }
 
     /// The source column names and generated name for each pair, in output order:
@@ -289,7 +297,7 @@ impl Fit<DataFrame> for RatioFeatures {
         let mut fitted = resolved;
         fitted.sort();
         fitted.dedup();
-        self.check_term_budget(fitted.len())?;
+        self.check_budgets(&fitted)?;
         check_generated_name_collisions(
             &x,
             self.named_pairs(&fitted).map(|(_, _, name)| name),
@@ -333,7 +341,7 @@ impl Transform<DataFrame> for RatioFeatures {
             // Fewer than two columns → no pairs → pass-through.
             return Ok(out);
         }
-        self.check_term_budget(n)?;
+        self.check_budgets(&self.fitted_columns)?;
 
         check_generated_name_collisions(
             &out,
@@ -380,7 +388,7 @@ impl FeatureNamesOut for RatioFeatures {
     fn feature_names_out(&self, input_columns: &[String]) -> Result<Vec<String>> {
         ensure_fitted(self.fitted, "RatioFeatures")?;
         ensure_required_present(input_columns, &self.fitted_columns, "RatioFeatures")?;
-        self.check_term_budget(self.fitted_columns.len())?;
+        self.check_budgets(&self.fitted_columns)?;
         let generated: Vec<String> = self
             .named_pairs(&self.fitted_columns)
             .map(|(_, _, name)| name)

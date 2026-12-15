@@ -129,6 +129,45 @@ pub(crate) fn check_term_count(who: &str, terms: Option<usize>, max_terms: usize
     }
 }
 
+/// Total UTF-8 bytes for pair names, including separators and reciprocals.
+pub(crate) fn pair_name_bytes(
+    columns: &[String],
+    separator: &str,
+    include_self: bool,
+    directions: usize,
+) -> Option<usize> {
+    let n = columns.len();
+    let pairs = pair_count(n, include_self)?;
+    if pairs == 0 {
+        return Some(0);
+    }
+
+    // Each source name occurs once with every other name, and twice more
+    // when a self pair is included. Reciprocals repeat the entire byte cost.
+    let occurrences = n
+        .saturating_sub(1)
+        .checked_add(if include_self { 2 } else { 0 })?;
+    let source_bytes = columns
+        .iter()
+        .try_fold(0usize, |sum, name| sum.checked_add(name.len()))?;
+    source_bytes
+        .checked_mul(occurrences)?
+        .checked_add(pairs.checked_mul(separator.len())?)?
+        .checked_mul(directions)
+}
+
+/// Reject an overflowing or excessive sum of generated name lengths.
+pub(crate) fn check_generated_name_bytes(who: &str, bytes: Option<usize>) -> Result<usize> {
+    bytes
+        .filter(|&n| n <= DEFAULT_MAX_TERM_BYTES)
+        .ok_or_else(|| {
+            Error::InvalidInput(format!(
+                "{who}: generated names exceed the {DEFAULT_MAX_TERM_BYTES}-byte budget. \
+             Select fewer columns, reduce expansion, or shorten column names."
+            ))
+        })
+}
+
 /// Check names before appending columns because `DataFrame::with_column`
 /// would replace an existing column with the same name.
 pub(crate) fn check_generated_name_collisions(
@@ -376,6 +415,27 @@ pub(crate) fn check_output_cells(
 mod tests {
     use super::*;
     use polars::prelude::{Column, NamedFrom};
+
+    #[test]
+    fn pair_name_bytes_counts_utf8_separators_self_pairs_and_reciprocals() {
+        let names = ["é".into(), "abc".into(), "".into()];
+        assert_eq!(pair_name_bytes(&names, "_x_", false, 1), Some(19));
+        assert_eq!(pair_name_bytes(&names, "_x_", true, 1), Some(38));
+        assert_eq!(pair_name_bytes(&names, "_div_", false, 2), Some(50));
+        assert_eq!(pair_name_bytes(&names[..1], "_x_", false, 1), Some(0));
+        assert_eq!(pair_name_bytes(&names, "_x_", false, usize::MAX), None);
+    }
+
+    #[test]
+    fn generated_name_byte_budget_rejects_excess_and_overflow() {
+        assert!(check_generated_name_bytes("Test", Some(DEFAULT_MAX_TERM_BYTES)).is_ok());
+        for bytes in [Some(DEFAULT_MAX_TERM_BYTES + 1), None] {
+            assert!(matches!(
+                check_generated_name_bytes("Test", bytes),
+                Err(Error::InvalidInput(msg)) if msg.contains("generated names exceed")
+            ));
+        }
+    }
 
     #[test]
     fn test_pair_count_matches_enumeration_and_detects_overflow() {

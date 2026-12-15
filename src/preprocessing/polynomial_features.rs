@@ -8,10 +8,16 @@ use crate::traits::FeatureNamesOut;
 use crate::traits::output_names::{ensure_fitted, ensure_required_present};
 use crate::traits::{Error, Fit, Result, Transform};
 use crate::util::{
-    DEFAULT_MAX_TERMS, check_term_count, require_f64_columns, series_mul, series_pow,
+    DEFAULT_MAX_TERMS, check_generated_name_bytes, check_term_count, require_f64_columns,
+    series_mul, series_pow,
 };
 use polars::prelude::*;
 use std::collections::HashSet;
+
+const BIAS_NAME: &str = "bias";
+const NAME_SEP: &str = "_";
+const INTERACTION_SUFFIX: &str = "_inter";
+const POWER_SUFFIX: &str = "^";
 
 /// Generate polynomial and interaction features.
 ///
@@ -28,7 +34,9 @@ use std::collections::HashSet;
 /// `degree` with `interaction_only`). `fit`, `transform` and
 /// `feature_names_out` reject a configuration that generates more than
 /// [`max_terms`](Self::max_terms) terms with [`Error::InvalidInput`] before
-/// generating any of them. The bias and pass-through columns do not count.
+/// generating any of them. The bias and pass-through columns do not count
+/// toward the term limit. Generated names, including the bias when enabled,
+/// must also fit within 256 MiB of UTF-8 text before any names are formatted.
 ///
 /// # Example
 ///
@@ -193,13 +201,62 @@ impl PolynomialFeatures {
             .filter(|(p, _)| **p > 0)
             .map(|(_, col)| col.as_str())
             .collect::<Vec<_>>()
-            .join("_");
+            .join(NAME_SEP);
         if power.iter().filter(|&&p| p > 0).count() > 1 {
-            name.push_str("_inter");
+            name.push_str(INTERACTION_SUFFIX);
         } else if power.iter().any(|&p| p > 1) {
-            name.push('^');
+            name.push_str(POWER_SUFFIX);
         }
         Some(name)
+    }
+
+    /// Byte length of the name assembled by `term_name`; allocates no text.
+    fn term_name_bytes(power: &[usize], columns: &[String]) -> Option<usize> {
+        let mut parts = 0usize;
+        let mut bytes = 0usize;
+        let mut pure_power = false;
+        for (&p, column) in power.iter().zip(columns) {
+            if p > 0 {
+                parts += 1;
+                bytes = bytes.checked_add(column.len())?;
+                pure_power |= p > 1;
+            }
+        }
+        match parts {
+            0 => Some(0),
+            1 if pure_power => bytes.checked_add(POWER_SUFFIX.len()),
+            1 => Some(bytes),
+            _ => bytes
+                .checked_add((parts - 1).checked_mul(NAME_SEP.len())?)?
+                .checked_add(INTERACTION_SUFFIX.len()),
+        }
+    }
+
+    fn check_name_budget(&self, columns: &[String]) -> Result<()> {
+        let mut total = if self.include_bias {
+            BIAS_NAME.len()
+        } else {
+            0
+        };
+        self.for_each_fit_power(columns.len(), |power| {
+            let bytes = Self::term_name_bytes(power, columns).and_then(|n| total.checked_add(n));
+            total = check_generated_name_bytes("PolynomialFeatures", bytes)?;
+            Ok(())
+        })
+    }
+
+    // A non-interaction-only plan of degree three or higher cannot fit:
+    // the first cube always collides with the corresponding square.
+    fn for_each_fit_power(
+        &self,
+        n_features: usize,
+        visit: impl FnMut(&[usize]) -> Result<()>,
+    ) -> Result<()> {
+        if self.degree >= 3 && !self.interaction_only {
+            Self::check_powers_through_first_cube(n_features, visit)
+        } else {
+            Self::for_each_power(n_features, self.degree, self.interaction_only, visit)
+        }
     }
 
     fn check_powers_through_first_cube(
@@ -429,7 +486,7 @@ impl Fit<DataFrame> for PolynomialFeatures {
             ));
         }
         let col_names = require_f64_columns(&x, "PolynomialFeatures")?;
-        if self.include_bias && col_names.iter().any(|c| c == "bias") {
+        if self.include_bias && col_names.iter().any(|c| c == BIAS_NAME) {
             return Err(Error::InvalidInput(
                 "PolynomialFeatures: input contains a column named 'bias', which collides \
                  with the synthetic bias column. Rename the input column or set \
@@ -438,13 +495,14 @@ impl Fit<DataFrame> for PolynomialFeatures {
             ));
         }
         self.check_term_budget(col_names.len())?;
+        self.check_name_budget(&col_names)?;
         // Reject name collisions up front: `transform` names each term with
         // `term_name`, and two equal names (e.g. an input column called
         // `a_b_inter` next to the `a * b` interaction) only fail later, inside
         // a fitted pipeline, as an opaque duplicate-column error.
         let mut seen: HashSet<String> = HashSet::new();
         if self.include_bias {
-            seen.insert("bias".to_string());
+            seen.insert(BIAS_NAME.to_string());
         }
         let check_power = |power: &[usize]| {
             if let Some(out_name) = Self::term_name(power, &col_names)
@@ -459,16 +517,7 @@ impl Fit<DataFrame> for PolynomialFeatures {
             }
             Ok(())
         };
-        if self.degree >= 3 && !self.interaction_only {
-            Self::check_powers_through_first_cube(col_names.len(), check_power)?;
-        } else {
-            Self::for_each_power(
-                col_names.len(),
-                self.degree,
-                self.interaction_only,
-                check_power,
-            )?;
-        }
+        self.for_each_fit_power(col_names.len(), check_power)?;
 
         // A column passed through unchanged must not share a name with a
         // generated one, or every `transform` fails on a duplicate column.
@@ -506,12 +555,13 @@ impl Transform<DataFrame> for PolynomialFeatures {
             )
         })?;
         self.check_term_budget(input_columns.len())?;
+        self.check_name_budget(input_columns)?;
 
         let mut columns: Vec<Column> = Vec::new();
         let n_rows = x.height();
 
         if self.include_bias {
-            let bias = Column::from(Series::new("bias".into(), vec![1.0f64; n_rows]));
+            let bias = Column::from(Series::new(BIAS_NAME.into(), vec![1.0f64; n_rows]));
             columns.push(bias);
         }
 
@@ -621,12 +671,13 @@ impl FeatureNamesOut for PolynomialFeatures {
         })?;
         ensure_required_present(input_columns, fitted_columns, "PolynomialFeatures")?;
         self.check_term_budget(fitted_columns.len())?;
+        self.check_name_budget(fitted_columns)?;
         // NOTE: no input-collision check here. `transform` rebuilds the frame
         // from the generated terms, so degree-1 terms intentionally reuse the
         // fitted input names; only pass-through columns must not collide.
         let mut names = Vec::new();
         if self.include_bias {
-            names.push("bias".to_string());
+            names.push(BIAS_NAME.to_string());
         }
         Self::for_each_power(
             fitted_columns.len(),
@@ -677,6 +728,28 @@ mod tests {
     }
 
     use super::*;
+
+    #[test]
+    fn polynomial_name_bytes_include_separators_and_suffixes() {
+        let names = ["é".into(), "".into(), "abc".into()];
+        for (power, expected) in [
+            ([0, 0, 0], None),
+            ([0, 1, 0], Some("")),
+            ([1, 0, 0], Some("é")),
+            ([2, 0, 0], Some("é^")),
+            ([2, 1, 0], Some("é__inter")),
+            ([1, 1, 1], Some("é__abc_inter")),
+        ] {
+            assert_eq!(
+                PolynomialFeatures::term_name(&power, &names).as_deref(),
+                expected
+            );
+            assert_eq!(
+                PolynomialFeatures::term_name_bytes(&power, &names),
+                Some(expected.map_or(0, str::len))
+            );
+        }
+    }
 
     fn make_test_df() -> DataFrame {
         let a = Column::from(Series::new("a".into(), &[1.0f64, 2.0, 3.0]));

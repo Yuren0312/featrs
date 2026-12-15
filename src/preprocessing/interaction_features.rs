@@ -38,8 +38,8 @@ use crate::traits::output_names::{
 };
 use crate::traits::{Error, Fit, Result, Transform};
 use crate::util::{
-    DEFAULT_MAX_TERMS, check_generated_name_collisions, check_term_count, numeric_f64_columns,
-    pair_count, series_mul,
+    DEFAULT_MAX_TERMS, check_generated_name_bytes, check_generated_name_collisions,
+    check_term_count, numeric_f64_columns, pair_count, pair_name_bytes, series_mul,
 };
 use polars::prelude::*;
 
@@ -58,6 +58,9 @@ const NAME_SEP: &str = "_x_";
 /// with self products). `fit` rejects more than
 /// [`max_terms`](InteractionFeaturesBuilder::max_terms) of them with
 /// [`Error::InvalidInput`] before any is generated.
+///
+/// `fit`, `transform` and `feature_names_out` also reject generated names
+/// totaling more than 256 MiB of UTF-8 text, before formatting them.
 ///
 /// # Example
 ///
@@ -119,6 +122,14 @@ impl InteractionFeatures {
     /// ```
     pub fn builder() -> InteractionFeaturesBuilder {
         InteractionFeaturesBuilder::default()
+    }
+
+    fn check_name_budget(&self, columns: &[String]) -> Result<()> {
+        check_generated_name_bytes(
+            "InteractionFeatures",
+            pair_name_bytes(columns, NAME_SEP, self.include_self_products, 1),
+        )?;
+        Ok(())
     }
 
     /// The source column names and generated name for each pair, in output order:
@@ -282,6 +293,7 @@ impl Fit<DataFrame> for InteractionFeatures {
             self.max_terms,
         )?;
 
+        self.check_name_budget(&resolved)?;
         check_generated_name_collisions(
             &x,
             self.named_pairs(&resolved).map(|(_, _, name)| name),
@@ -320,6 +332,7 @@ impl Transform<DataFrame> for InteractionFeatures {
             })?;
         }
 
+        self.check_name_budget(&self.fitted_columns)?;
         check_generated_name_collisions(
             &out,
             self.named_pairs(&self.fitted_columns)
@@ -369,6 +382,7 @@ impl FeatureNamesOut for InteractionFeatures {
     fn feature_names_out(&self, input_columns: &[String]) -> Result<Vec<String>> {
         ensure_fitted(self.fitted, "InteractionFeatures")?;
         ensure_required_present(input_columns, &self.fitted_columns, "InteractionFeatures")?;
+        self.check_name_budget(&self.fitted_columns)?;
         let generated: Vec<String> = self
             .named_pairs(&self.fitted_columns)
             .map(|(_, _, name)| name)
