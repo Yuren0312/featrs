@@ -83,10 +83,13 @@ pub const DEFAULT_MAX_TERMS: usize = 1_000_000;
 /// keys. Raise it with the transformer's `max_term_bytes` setter.
 pub const DEFAULT_MAX_TERM_BYTES: usize = 256 * 1024 * 1024;
 
-/// The default `max_ngram_work` budget for
-/// [`CharacterNGramVectorizer`](crate::preprocessing::text::char_ngram_vectorizer::CharacterNGramVectorizer):
-/// the number of characters one document's n-grams may copy while `fit`
-/// enumerates them.
+/// Default `max_ngram_work` limit for text vectorizers.
+///
+/// [`CountVectorizer`](crate::preprocessing::text::count_vectorizer::CountVectorizer)
+/// and [`TFIDFVectorizer`](crate::preprocessing::text::tfidf_vectorizer::TFIDFVectorizer)
+/// count candidate UTF-8 bytes per pass over the input.
+/// [`CharacterNGramVectorizer`](crate::preprocessing::text::char_ngram_vectorizer::CharacterNGramVectorizer)
+/// counts candidate characters per document during fit.
 ///
 /// This bounds time, not memory. Memory budgets cannot see a document that
 /// offers few distinct keys but walks a huge number of occurrences:

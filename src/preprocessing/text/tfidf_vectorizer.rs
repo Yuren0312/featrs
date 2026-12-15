@@ -11,7 +11,7 @@ use crate::preprocessing::text::count_vectorizer::{CountVectorizer, Tokenizer};
 use crate::traits::FeatureNamesOut;
 use crate::traits::output_names::ensure_fitted;
 use crate::traits::{Error, Fit, Result, Transform};
-use crate::util::DEFAULT_MAX_OUTPUT_CELLS;
+use crate::util::{DEFAULT_MAX_NGRAM_WORK, DEFAULT_MAX_OUTPUT_CELLS};
 use polars::prelude::*;
 
 /// How a term's raw count is turned into its term frequency.
@@ -104,6 +104,7 @@ pub enum NormMethod {
 /// `fit` and `transform` both build the dense count matrix of their input, so
 /// both reject one larger than [`max_output_cells`](Self::max_output_cells)
 /// with [`Error::InvalidInput`] before allocating it.
+/// Candidate enumeration is also bounded by [`max_ngram_work`](Self::max_ngram_work).
 ///
 /// # Example
 ///
@@ -148,6 +149,7 @@ pub struct TFIDFVectorizer {
     norm: NormMethod,
     sublinear_tf: bool,
     max_output_cells: usize,
+    max_ngram_work: usize,
     /// The fitted count vectorizer, which owns the learned vocabulary and the
     /// tokenization state, so `transform` counts terms exactly the way `fit`
     /// did. Its columns are the vocabulary entries in index order, which is
@@ -271,6 +273,21 @@ impl TFIDFVectorizer {
         self
     }
 
+    /// Limit the UTF-8 bytes of candidate terms in each count vectorizer pass
+    /// (default [`DEFAULT_MAX_NGRAM_WORK`]).
+    ///
+    /// Fit runs a vocabulary pass and a count pass, each with this limit.
+    /// Transform runs only the count pass. See [`CountVectorizer::max_ngram_work`]
+    /// for what is counted. Changing the limit preserves the fitted weights.
+    pub fn max_ngram_work(mut self, n: usize) -> Self {
+        self.max_ngram_work = n;
+        self.count_vectorizer = self
+            .count_vectorizer
+            .take()
+            .map(|vectorizer| vectorizer.max_ngram_work(n));
+        self
+    }
+
     /// Discard the learned vocabulary and inverse document frequencies.
     ///
     /// Every configuration change invalidates what was learned from the old
@@ -291,7 +308,8 @@ impl TFIDFVectorizer {
             .min_df(self.min_df)
             .max_df(self.max_df)
             .lowercase(self.lowercase)
-            .max_output_cells(self.max_output_cells);
+            .max_output_cells(self.max_output_cells)
+            .max_ngram_work(self.max_ngram_work);
         if let Some(max) = self.max_features {
             vectorizer = vectorizer.max_features(max);
         }
@@ -322,6 +340,7 @@ impl Default for TFIDFVectorizer {
             norm: NormMethod::L2,
             sublinear_tf: false,
             max_output_cells: DEFAULT_MAX_OUTPUT_CELLS,
+            max_ngram_work: DEFAULT_MAX_NGRAM_WORK,
             count_vectorizer: None,
             idf: None,
         }
@@ -1292,6 +1311,29 @@ mod tests {
             .to_string();
         assert!(err.contains("TFIDFVectorizer.feature_names_out"), "{err}");
         assert!(err.contains(&format!("'{column}'")), "{err}");
+    }
+
+    #[test]
+    fn test_ngram_work_limit_reaches_fit_and_transform() {
+        let train = make_df(&["a b"]);
+        let mut v = TFIDFVectorizer::new()
+            .column("text")
+            .ngram_range(1, 2)
+            .max_ngram_work(5);
+        v.fit(train.clone()).unwrap();
+        assert_eq!(v.transform(train.clone()).unwrap().width(), 3);
+
+        let mut v = v.max_ngram_work(4);
+        for err in [
+            v.transform(train.clone()).unwrap_err(),
+            v.fit(train).unwrap_err(),
+        ] {
+            assert!(matches!(err, Error::InvalidInput(_)), "{err}");
+            assert!(
+                err.to_string().contains("TFIDFVectorizer: candidate terms"),
+                "{err}"
+            );
+        }
     }
 
     /// #392: `fit` builds the dense count matrix of its input, so it rejects
