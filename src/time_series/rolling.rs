@@ -9,6 +9,10 @@ use crate::traits::output_names::{ensure_fitted, ensure_required_present};
 use crate::traits::{Error, Fit, Result, Transform};
 use polars::prelude::*;
 
+// Keep the full time-series benchmark (100,000 rows, a 1,000-row window,
+// and one column) within the default limit of 100 million window elements.
+const DEFAULT_MAX_WINDOW_WORK: usize = 100_000_000;
+
 /// Rolling window function to apply.
 #[derive(Clone, Copy)]
 pub enum RollingFn {
@@ -35,6 +39,9 @@ pub enum RollingFn {
 /// Every configured column must be [`Float64`](DataType::Float64); `fit`
 /// rejects any other dtype with [`Error::InvalidInput`].
 ///
+/// `transform` rejects inputs that exceed the [window work budget](Self::max_window_work),
+/// which defaults to 100 million window elements across all configured columns.
+///
 /// # Example
 ///
 /// ```rust
@@ -56,6 +63,7 @@ pub struct RollingAggregator {
     columns: Vec<String>,
     window_size: usize,
     function: RollingFn,
+    max_window_work: usize,
 }
 
 impl RollingAggregator {
@@ -67,7 +75,40 @@ impl RollingAggregator {
             columns: columns.iter().map(|s| s.to_string()).collect(),
             window_size,
             function,
+            max_window_work: DEFAULT_MAX_WINDOW_WORK,
         }
+    }
+
+    /// Set the maximum window work per transform.
+    ///
+    /// The estimate is the window size times the number of complete windows
+    /// times the number of configured columns. Each complete window counts
+    /// even if it contains nulls; an aggregator may make multiple passes over
+    /// its elements. If no window is complete, the estimate is zero.
+    /// Raise this limit only when the caller can afford the additional work.
+    pub fn max_window_work(mut self, n: usize) -> Self {
+        self.max_window_work = n;
+        self
+    }
+
+    fn check_window_work(&self, height: usize) -> Result<()> {
+        // A fitted aggregator has a window size of at least two.
+        let complete_windows = height.saturating_sub(self.window_size - 1);
+        let work = complete_windows
+            .checked_mul(self.window_size)
+            .and_then(|work| work.checked_mul(self.columns.len()));
+        if work.is_none_or(|work| work > self.max_window_work) {
+            return Err(Error::InvalidInput(format!(
+                "RollingAggregator.transform: {} complete windows of size {} across {} configured \
+                 columns exceed the max_window_work budget of {}. Reduce the rows, window size, \
+                 or columns, or raise the budget with .max_window_work(n).",
+                complete_windows,
+                self.window_size,
+                self.columns.len(),
+                self.max_window_work
+            )));
+        }
+        Ok(())
     }
 
     fn rolling_series(&self, s: &Series) -> Result<Series> {
@@ -156,6 +197,7 @@ impl Transform<DataFrame> for RollingAggregator {
         if !self.fitted {
             return Err(Error::NotFitted("RollingAggregator".into()));
         }
+        self.check_window_work(x.height())?;
         let mut out = x.clone();
 
         for col in &self.columns {
@@ -397,6 +439,47 @@ mod tests {
             rolling_mean(&[None, Some(2.0), Some(4.0), None], 2),
             vec![None, None, Some(3.0), None]
         );
+    }
+
+    #[test]
+    fn test_window_work_budget_uses_transform_rows_and_all_columns() {
+        let small = df!("x" => [1.0, 2.0], "y" => [3.0, 4.0]).unwrap();
+        let large = df!("x" => [1.0, 2.0, 3.0], "y" => [4.0, 5.0, 6.0]).unwrap();
+        for function in [
+            RollingFn::Mean,
+            RollingFn::Std,
+            RollingFn::Min,
+            RollingFn::Max,
+            RollingFn::Sum,
+        ] {
+            let mut r = RollingAggregator::new(&["x", "y"], 2, function).max_window_work(4);
+            r.fit(small.clone()).unwrap();
+            assert_eq!(r.transform(small.clone()).unwrap().width(), 4);
+            assert!(matches!(
+                r.transform(large.clone()),
+                Err(Error::InvalidInput(msg)) if msg.contains("max_window_work budget of 4")
+            ));
+        }
+    }
+
+    #[test]
+    fn test_no_complete_windows_with_zero_budget() {
+        let frame = df!("x" => [1.0, 2.0]).unwrap();
+        let mut r = RollingAggregator::new(&["x"], usize::MAX, RollingFn::Sum).max_window_work(0);
+        r.fit(frame.clone()).unwrap();
+        let result = r.transform(frame).unwrap();
+        let name = format!("x_sum_{}", usize::MAX);
+        assert_eq!(result.column(&name).unwrap().null_count(), 2);
+    }
+
+    #[test]
+    fn test_window_work_overflow_is_rejected() {
+        let r = RollingAggregator::new(&["x", "y"], 2, RollingFn::Mean).max_window_work(usize::MAX);
+        // The first product fits; counting both columns overflows.
+        assert!(matches!(
+            r.check_window_work(usize::MAX / 2),
+            Err(Error::InvalidInput(msg)) if msg.contains("max_window_work")
+        ));
     }
 
     #[test]
